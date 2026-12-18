@@ -1,21 +1,195 @@
 name: SAST Node.js - 500 Rules (Same Organization)
-
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
   group: sast-nodejs-assessment
   cancel-in-progress: false
-
 jobs:
   sast:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
-
     defaults:
       run:
         shell: bash
+    env:
+      ORCHESTRATOR_VERSION: "2.0.0"
+      CUSTOMER_ID: ${{ vars.CUSTOMER_ID }}
+      ASSESSMENT_ID: ${{ vars.ASSESSMENT_ID }}
+      TARGET_REPO_URL: ${{ vars.TARGET_REPO_URL }}
+      TARGET_REPO_BRANCH: ${{ vars.TARGET_REPO_BRANCH }}
+      TARGET_REPO_COMMIT: ${{ vars.TARGET_REPO_COMMIT }}
+      PROJECT_LANGUAGE: nodejs
+      EXTRACT_EVIDENCE: ${{ vars.EXTRACT_EVIDENCE || 'false' }}
+      EVIDENCE_CONTEXT_LINES: ${{ vars.EVIDENCE_CONTEXT_LINES || '15' }}
+      EVIDENCE_MAX_LINES: ${{ vars.EVIDENCE_MAX_LINES || '100' }}
+      UPLOAD_ARTIFACTS: ${{ vars.UPLOAD_ARTIFACTS || 'false' }}
+      ARTIFACT_RETENTION_DAYS: ${{ vars.ARTIFACT_RETENTION_DAYS || '7' }}
+      LIVE_SCAN_LOG: ${{ vars.LIVE_SCAN_LOG || 'false' }}
+      SCAN_TIMEOUT_MINUTES: ${{ vars.SCAN_TIMEOUT_MINUTES || '90' }}
+      AUDIT_TIMEOUT_MINUTES: ${{ vars.AUDIT_TIMEOUT_MINUTES || '180' }}
+      AUDIT_RULE_TIMEOUT_SECONDS: ${{ vars.AUDIT_RULE_TIMEOUT_SECONDS || '120' }}
+      AUDIT_JOBS: ${{ vars.AUDIT_JOBS || '2' }}
+      SCAN_JOBS: ${{ vars.SCAN_JOBS || '2' }}
+    steps:
+      - name: Checkout do orquestrador
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Validar ambiente
+        run: |
+          git --version
+          docker --version
+          python3 --version
+          bash -n scripts/prepare_source.sh
+          bash -n scripts/run_sast.sh
+          bash -n scripts/run_rule_audit.sh
+          python3 -m py_compile scripts/*.py
+      - name: Validar parametros
+        run: |
+          [[ "$CUSTOMER_ID" =~ ^[A-Za-z0-9_-]+$ ]]
+          [[ "$ASSESSMENT_ID" =~ ^[A-Za-z0-9_-]+$ ]]
+          [[ "$TARGET_REPO_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          git check-ref-format "refs/heads/$TARGET_REPO_BRANCH"
+          python3 - <<'PYCODE'
+          import os, re
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ['TARGET_REPO_URL'])
+          assert u.scheme=='https' and u.netloc=='github.com' and not u.query and not u.fragment
+          assert re.fullmatch(r'/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',u.path) and not any(x in ('.','..') for x in u.path.split('/'))
+          owner,repo=u.path.strip('/').split('/')
+          assert owner.lower()==os.environ['GITHUB_REPOSITORY_OWNER'].lower(), 'Target fora da organização do orquestrador'
+          assert f"{owner}/{repo.removesuffix('.git')}".lower()!=os.environ['GITHUB_REPOSITORY'].lower(), 'Use um repositório orquestrador separado'
+          assert os.environ['EXTRACT_EVIDENCE']=='true', 'Este projeto exige autorização de evidências; configure true'
+          for k in ('EXTRACT_EVIDENCE','UPLOAD_ARTIFACTS','LIVE_SCAN_LOG'):
+              assert os.environ[k] in ('true','false'), k
+          for k,a,b in [('EVIDENCE_CONTEXT_LINES',0,50),('EVIDENCE_MAX_LINES',1,200),('SCAN_TIMEOUT_MINUTES',1,95),('SCAN_JOBS',1,2),('ARTIFACT_RETENTION_DAYS',1,90),('AUDIT_TIMEOUT_MINUTES',1,195),('AUDIT_RULE_TIMEOUT_SECONDS',10,600),('AUDIT_JOBS',1,2)]:
+              assert re.fullmatch(r'0|[1-9][0-9]*',os.environ[k]) and a<=int(os.environ[k])<=b,k
+          PYCODE
+      - name: Preparar ambiente temporario
+        id: prepare
+        run: |
+          umask 077
+          [[ "$ASSESSMENT_ID" =~ ^[A-Za-z0-9_-]+$ ]]
+          SOURCE_DIR=$(mktemp -d "$RUNNER_TEMP/sast-source-XXXXXXXX")
+          RESULT_DIR=$(mktemp -d "$RUNNER_TEMP/sast-results-XXXXXXXX")
+          printf 'SOURCE_DIR=%s\nRESULT_DIR=%s\n' "$SOURCE_DIR" "$RESULT_DIR" >> "$GITHUB_ENV"
+      - name: Recuperar codigo autorizado
+        env:
+          TARGET_REPO_USER: ${{ secrets.TARGET_REPO_USER }}
+          TARGET_REPO_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+        run: bash scripts/prepare_source.sh
+      - name: Gerar inventario Node.js
+        run: python3 scripts/inventory.py "$SOURCE_DIR" "$RESULT_DIR/inventory.json"
+      - name: Executar analise SAST Node.js
+        id: scanner
+        timeout-minutes: 105
+        run: bash scripts/run_sast.sh
+      - name: Auditar execução individual das 500 regras
+        id: audit
+        if: ${{ steps.scanner.outcome == 'success' }}
+        timeout-minutes: 205
+        run: bash scripts/run_rule_audit.sh run
+      - name: Diagnosticar resultados
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: |
+          ls -lah "$RESULT_DIR"
+          if [[ -s "$RESULT_DIR/scan-status.json" ]]; then cat "$RESULT_DIR/scan-status.json"; fi
+          free -h
+          df -h /
+      - name: Consolidar resultados e evidencias
+        id: evidence
+        if: ${{ always() && steps.prepare.outcome == 'success' && env.EXTRACT_EVIDENCE == 'true' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          test -s "$RESULT_DIR/semgrep-results.json"
+          python3 scripts/extract_evidence.py "$SOURCE_DIR" "$RESULT_DIR"
+      - name: Validar integridade dos findings e evidencias
+        id: validate_evidence
+        if: ${{ always() && steps.prepare.outcome == 'success' && env.EXTRACT_EVIDENCE == 'true' }}
+        run: |
+          python3 - <<'PYCODE'
+          import hashlib,json,os
+          from pathlib import Path
+          p=Path(os.environ['RESULT_DIR'])
+          raw=(p/'semgrep-results-original.json').read_bytes()
+          original=json.loads(raw)
+          data=json.loads((p/'semgrep-results.json').read_text())
+          status=json.loads((p/'evidence-status.json').read_text())
+          old,new=original['results'],data['results']
+          assert isinstance(old,list) and isinstance(new,list) and len(old)==len(new)
+          valid=0
+          for a,b in zip(old,new):
+              assert all(a.get(k)==b.get(k) for k in ('check_id','path','start','end')), 'Identidade alterada'
+              e=b.get('extra',{}); v=e.get('evidence',{}); code=e.get('lines'); block=v.get('context_code')
+              if (e.get('evidence_status')=='collected' and v.get('status')=='collected'
+                  and isinstance(code,str) and code.strip() and code==v.get('matched_code')
+                  and isinstance(block,str) and block.strip()
+                  and hashlib.sha256(block.encode()).hexdigest()==v.get('evidence_sha256')
+                  and v.get('commit')==os.environ['TARGET_REPO_COMMIT']):
+                  valid+=1
+          es=data['evidence_summary']
+          assert es['original_result_sha256']==hashlib.sha256(raw).hexdigest()
+          assert es['total_findings']==len(new) and es['evidence_collected']==valid and es['evidence_unavailable']==len(new)-valid
+          print(f'Findings: {len(new)} | Evidências válidas: {valid}')
+          assert valid==len(new) and es['status']==status['status']=='COMPLETED', 'Evidências incompletas'
+          PYCODE
+      - name: Gerar indicadores
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        env:
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
+          SCAN_OUTCOME: ${{ steps.scanner.outcome }}
+          EVIDENCE_OUTCOME: ${{ steps.evidence.outcome }}
+          EVIDENCE_VALIDATION_OUTCOME: ${{ steps.validate_evidence.outcome }}
+        run: python3 scripts/generate_summary.py "$RESULT_DIR"
+      - name: Remover copia temporaria
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: |
+          case "$SOURCE_DIR" in
+            "$RUNNER_TEMP"/sast-source-*) rm -rf -- "$SOURCE_DIR"; test ! -e "$SOURCE_DIR";;
+            *) exit 1;;
+          esac
+      - name: Calcular hashes
+        id: integrity
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: |
+          cd "$RESULT_DIR"
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+          test -s SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Publicar resultados autorizados
+        if: ${{ always() && steps.prepare.outcome == 'success' && steps.integrity.outcome == 'success' && vars.UPLOAD_ARTIFACTS == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sast-nodejs-500-${{ vars.ASSESSMENT_ID }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESULT_DIR }}/
+          retention-days: ${{ vars.ARTIFACT_RETENTION_DAYS || '7' }}
+          if-no-files-found: error
+      - name: Publicar resumo
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: |
+          python3 - <<'PYCODE'
+          import json,os
+          from pathlib import Path
+          p=Path(os.environ['RESULT_DIR'])/'summary.json'
+          d=json.loads(p.read_text()) if p.is_file() else {}
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('## SAST Node.js\n\n| Indicador | Resultado |\n|---|---|\n')
+              for k in ('status','configured_rules','individually_verified_rules','unverified_rules','rules_audit_status','bulk_count_divergences','total_findings','total_errors','source_files_scanned','estimated_source_file_coverage_percent','evidence_status','evidence_collected','evidence_unavailable','evidence_coverage_percent'):
+                  f.write(f'| {k} | {d.get(k,"N/D")} |\n')
+          PYCODE
+      - name: Limpar resultados temporarios
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: |
+          case "$RESULT_DIR" in
+            "$RUNNER_TEMP"/sast-results-*) rm -rf -- "$RESULT_DIR"; test ! -e "$RESULT_DIR";;
+            *) exit 1;;
+          esac
+
