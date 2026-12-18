@@ -1,0 +1,9 @@
+workspace/
+results/
+node_modules/
+.env
+.env.*
+*.pem
+*.key
+__pycache__/
+.venv/
