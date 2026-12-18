@@ -1,0 +1,21 @@
+name: SAST Node.js - 500 Rules (Same Organization)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sast-nodejs-assessment
+  cancel-in-progress: false
+
+jobs:
+  sast:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    defaults:
+      run:
+        shell: bash
