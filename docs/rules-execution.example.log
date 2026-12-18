@@ -1,0 +1,7 @@
+EXEMPLO SIMULADO — NÃO REPRESENTA EXECUÇÃO REAL
+CONFIGURED=500 VERIFIED=0
+START individual_scans=500 eligible_files=12
+nodejs-unsafe-eval EXECUTED_WITH_FINDINGS files=12 findings=2 bulk=2 divergence=False exit=0 duration_seconds=1.410
+nodejs-http-query-to-fs-readfile EXECUTED_NO_FINDINGS files=12 findings=0 bulk=0 divergence=False exit=0 duration_seconds=1.235
+nodejs-http-headers-to-http-request RULE_TIMEOUT files=- findings=- bulk=0 divergence=False exit=124
+FINAL status=INCOMPLETE configured=500 invoked=3 verified=2 unverified=498 divergences=0
